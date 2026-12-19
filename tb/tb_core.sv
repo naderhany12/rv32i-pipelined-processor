@@ -162,4 +162,75 @@ module tb_core #(
     end
   end
 
+`ifndef SYNTHESIS
+  // ============================================================
+  // Phase 4 (Bonus): Functional Coverage (4 Categories, 26 Points)
+  // ============================================================
+  logic [31:0] prev_icache_hits_q, prev_icache_misses_q;
+  logic [31:0] prev_dcache_hits_q, prev_dcache_misses_q;
+  logic [31:0] prev_itlb_hits_q,   prev_itlb_misses_q;
+  logic [31:0] prev_dtlb_hits_q,   prev_dtlb_misses_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      prev_icache_hits_q   <= 32'd0;
+      prev_icache_misses_q <= 32'd0;
+      prev_dcache_hits_q   <= 32'd0;
+      prev_dcache_misses_q <= 32'd0;
+      prev_itlb_hits_q     <= 32'd0;
+      prev_itlb_misses_q   <= 32'd0;
+      prev_dtlb_hits_q     <= 32'd0;
+      prev_dtlb_misses_q   <= 32'd0;
+    end else begin
+      // Category 1: Pipeline Hazards (Phase 1)
+      cov_fwd_exmem:      cover (dut.idex_valid_q && ((dut.fwd_a_sel == 2'b01) || (dut.fwd_b_sel == 2'b01)));
+      cov_fwd_memwb:      cover (dut.idex_valid_q && ((dut.fwd_a_sel == 2'b10) || (dut.fwd_b_sel == 2'b10)));
+      cov_fwd_priority:   cover (dut.idex_valid_q &&
+                                 (((dut.fwd_a_sel == 2'b01) && dut.memwb_valid_q && dut.memwb_ctrl_q.reg_write &&
+                                   (dut.memwb_rd_addr_q == dut.idex_rs1_addr_q)) ||
+                                  ((dut.fwd_b_sel == 2'b01) && dut.memwb_valid_q && dut.memwb_ctrl_q.reg_write &&
+                                   (dut.memwb_rd_addr_q == dut.idex_rs2_addr_q))));
+      cov_load_use_stall: cover (dut.stall_id && dut.bubble_ex && !dut.global_stall);
+
+      // Category 2: Branches & Prediction (Phase 2)
+      cov_br_taken:          cover (dut.bp_update_en && dut.actual_taken_ex);
+      cov_br_not_taken:      cover (dut.bp_update_en && !dut.actual_taken_ex);
+      cov_bp_pred_correct:   cover (dut.bp_update_en && !dut.branch_redirect_ex);
+      cov_bp_mispredict:     cover (dut.bp_mispredict_ex);
+      cov_bp_pred_taken_hit: cover (dut.bp_update_en && dut.idex_pred_taken_q && !dut.branch_redirect_ex);
+      cov_jump_taken:        cover (dut.idex_valid_q && dut.idex_ctrl_q.is_jump &&
+                                    !dut.ex_exc_valid && !dut.global_stall);
+
+      // Category 3: Precise Exceptions & Traps (Phase 2)
+      cov_exc_misaligned_inst:  cover (dut.memwb_valid_q && dut.memwb_exc_valid_q && (dut.memwb_exc_cause_q == 4'd0));
+      cov_exc_illegal:          cover (dut.memwb_valid_q && dut.memwb_exc_valid_q && (dut.memwb_exc_cause_q == 4'd2));
+      cov_exc_misaligned_load:  cover (dut.memwb_valid_q && dut.memwb_exc_valid_q && (dut.memwb_exc_cause_q == 4'd4));
+      cov_exc_misaligned_store: cover (dut.memwb_valid_q && dut.memwb_exc_valid_q && (dut.memwb_exc_cause_q == 4'd6));
+      cov_exc_ecall:            cover (dut.memwb_valid_q && dut.memwb_exc_valid_q && (dut.memwb_exc_cause_q == 4'd11));
+      cov_trap_vec_redirect:    cover (!dut.global_stall && dut.trap_vec_redirect);
+
+      // Category 4: Cache & TLB Memory Hierarchy (Phase 3)
+      cov_icache_hit:  cover (dut.icache_hits   > prev_icache_hits_q);
+      cov_icache_miss: cover (dut.icache_misses > prev_icache_misses_q);
+      cov_dcache_hit:  cover (dut.dcache_hits   > prev_dcache_hits_q);
+      cov_dcache_miss: cover (dut.dcache_misses > prev_dcache_misses_q);
+      cov_itlb_hit:    cover (dut.itlb_hits     > prev_itlb_hits_q);
+      cov_itlb_miss:   cover (dut.itlb_misses   > prev_itlb_misses_q);
+      cov_dtlb_hit:    cover (dut.dtlb_hits     > prev_dtlb_hits_q);
+      cov_dtlb_miss:   cover (dut.dtlb_misses   > prev_dtlb_misses_q);
+      cov_if_stall:    cover (dut.if_stall);
+      cov_mem_stall:   cover (dut.mem_stall);
+
+      prev_icache_hits_q   <= dut.icache_hits;
+      prev_icache_misses_q <= dut.icache_misses;
+      prev_dcache_hits_q   <= dut.dcache_hits;
+      prev_dcache_misses_q <= dut.dcache_misses;
+      prev_itlb_hits_q     <= dut.itlb_hits;
+      prev_itlb_misses_q   <= dut.itlb_misses;
+      prev_dtlb_hits_q     <= dut.dtlb_hits;
+      prev_dtlb_misses_q   <= dut.dtlb_misses;
+    end
+  end
+`endif
+
 endmodule : tb_core
