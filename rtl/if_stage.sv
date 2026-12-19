@@ -1,13 +1,15 @@
 // ============================================================
-// if_stage.sv — PC + I-TLB + PTW + I-Cache + imem
+// if_stage.sv — PC + Branch Predictor redirect + I-TLB + PTW + I-Cache + imem
 // ============================================================
 module if_stage (
     input  logic        clk,
     input  logic        rst_n,
-    input  logic        stall,          // Load-use stall (from hazard_unit)
+    input  logic        stall,          // Hold PC (load-use stall or trap halt)
     input  logic        global_stall,   // Memory hierarchy stall (I or D side)
-    input  logic        pc_sel_jump,    // 1 = redirect PC (from EX)
-    input  logic [31:0] pc_jump_target,
+    input  logic        pc_sel_jump,    // 1 = redirect PC (jump, mispredict, or trap vector)
+    input  logic [31:0] pc_jump_target, // Redirect target PC from EX
+    input  logic        pred_taken,     // Phase 2: 1 = BP predicts branch taken
+    input  logic [31:0] pred_target,    // Phase 2: Predicted target PC from BTB
     output logic [31:0] pc_out,
     output logic [31:0] instr_out,
     output logic        if_stall,
@@ -17,7 +19,7 @@ module if_stage (
     output logic [31:0] itlb_misses
 );
 
-  logic [31:0] pc_q;
+  logic [31:0] pc_q, pc_d;
   logic        fetch_done_q, tlb_translated_q;
   logic [31:0] saved_instr_q, saved_paddr_q;
 
@@ -103,12 +105,18 @@ module if_stage (
       .rdata(imem_rdata)
   );
 
-  // ---------------- PC & stall-safe result latching ----------------
+  // ---------------- Next-PC priority: EX redirect > BP prediction > PC+4 ----------------
+  always_comb begin
+    if (pc_sel_jump)     pc_d = pc_jump_target;
+    else if (pred_taken) pc_d = pred_target;
+    else                 pc_d = pc_q + 32'd4;
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n)            pc_q <= 32'd0;
-    else if (global_stall) pc_q <= pc_q;
+    else if (global_stall) pc_q <= pc_q;           // Freeze PC during cache/TLB stall
     else if (pc_sel_jump)  pc_q <= pc_jump_target; // Redirect overrides load-use stall
-    else if (!stall)       pc_q <= pc_q + 32'd4;
+    else if (!stall)       pc_q <= pc_d;
   end
 
   // Hold finished instruction/translation if the other stage is still stalling

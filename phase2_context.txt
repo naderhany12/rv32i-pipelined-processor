@@ -1,0 +1,1300 @@
+]633;E;for f in rtl/rv32i_pkg.sv rtl/branch_predictor.sv rtl/if_stage.sv rtl/id_stage.sv rtl/ex_stage.sv rtl/mem_stage.sv rtl/core_top.sv tb/tb_core.sv tb/programs/sample_branch.s sw/golden_model.py sw/asm.py;6f54e719-6d9c-409d-b029-934b01df7e73]633;C===== FILE: rtl/rv32i_pkg.sv =====
+// ============================================================
+// rv32i_pkg.sv — Shared types and control structs for RV32I
+// ============================================================
+package rv32i_pkg;
+
+  typedef enum logic [3:0] {
+    ALU_ADD,
+    ALU_SUB,
+    ALU_AND,
+    ALU_OR,
+    ALU_XOR,
+    ALU_SLL,
+    ALU_SRL,
+    ALU_SRA,
+    ALU_SLT,
+    ALU_SLTU,
+    ALU_LUI,
+    ALU_COPY_B
+  } alu_op_e;
+
+  typedef enum logic [1:0] {
+    WB_ALU,
+    WB_MEM,
+    WB_PC4
+  } wb_sel_e;
+
+  typedef enum logic {
+    OP_A_RS1,
+    OP_A_PC
+  } opa_sel_e;
+
+  typedef enum logic {
+    OP_B_RS2,
+    OP_B_IMM
+  } opb_sel_e;
+
+  // Decoded control signals for one instruction.
+  // All-zero ('0) represents an inert pipeline bubble.
+  typedef struct packed {
+    logic        reg_write;
+    logic        mem_read;
+    logic        mem_write;
+    logic [1:0]  mem_size;      // 00=byte, 01=half, 10=word
+    logic        mem_unsigned;
+    wb_sel_e     wb_sel;
+    opa_sel_e    opa_sel;
+    opb_sel_e    opb_sel;
+    alu_op_e     alu_op;
+    logic        is_jump;       // JAL / JALR
+    logic        is_branch;     // Phase 2: BEQ/BNE/BLT/BGE/BLTU/BGEU
+    logic [2:0]  branch_funct3; // Phase 2: funct3 for branch condition
+    logic        is_ecall;      // Phase 2: ECALL exception
+    logic        is_ebreak;     // Clean simulation halt
+    logic        illegal;       // Phase 2: Illegal instruction exception
+  } ctrl_t;
+
+endpackage : rv32i_pkg
+===== FILE: rtl/branch_predictor.sv =====
+// ============================================================
+// branch_predictor.sv — PHASE 2 STUB
+// ------------------------------------------------------------
+// Default behavior: Static "always not-taken" predictor.
+//
+// Phase 2 TODO:
+//   1. First verify branch execution & misprediction flushing
+//      with this static not-taken stub.
+//   2. Upgrade to a 2-bit saturating-counter BHT + small BTB
+//      (e.g., 32 or 64 entries indexed by PC[7:2]).
+//   3. Compare misprediction rate and CPI (static vs. dynamic)
+//      in your final report.
+// ============================================================
+module branch_predictor #(
+    parameter int ENTRIES = 64
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+
+    // Fetch-stage prediction query
+    input  logic [31:0] fetch_pc,
+    output logic        pred_taken,
+    output logic [31:0] pred_target,
+
+    // Execute-stage resolution update
+    input  logic        update_en,
+    input  logic [31:0] update_pc,
+    input  logic        update_taken,
+    input  logic [31:0] update_target
+);
+
+  /* verilator lint_off UNUSEDSIGNAL */
+  // ---------------- STUB: replace in Phase 2 ----------------
+  assign pred_taken  = 1'b0;
+  assign pred_target = fetch_pc + 32'd4;
+  // ---------------- end stub ----------------
+  /* verilator lint_on UNUSEDSIGNAL */
+
+endmodule : branch_predictor
+===== FILE: rtl/if_stage.sv =====
+// ============================================================
+// if_stage.sv — Program counter + instruction fetch.
+// ============================================================
+module if_stage (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        stall,          // Hold PC (from hazard_unit)
+    input  logic        pc_sel_jump,    // 1 = redirect PC (from EX)
+    input  logic [31:0] pc_jump_target,
+    output logic [31:0] pc_out,
+    output logic [31:0] instr_out
+);
+
+  logic [31:0] pc_q, pc_d;
+  logic [31:0] instr;
+
+  imem #(.DEPTH(4096)) imem_inst (
+      .addr (pc_q),
+      .rdata(instr)
+  );
+
+  always_comb begin
+    if (pc_sel_jump) pc_d = pc_jump_target;
+    else             pc_d = pc_q + 32'd4;
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)           pc_q <= 32'd0;
+    else if (pc_sel_jump) pc_q <= pc_jump_target; // Redirect overrides stall
+    else if (!stall)      pc_q <= pc_d;
+  end
+
+  assign pc_out    = pc_q;
+  assign instr_out = instr;
+
+endmodule : if_stage
+===== FILE: rtl/id_stage.sv =====
+// ============================================================
+// id_stage.sv — Decode + immediate generation + regfile read.
+//
+// Phase 1 subset: R-type, I-type ALU ops, loads, stores, LUI,
+// AUIPC, JAL, JALR, and EBREAK (clean testbench halt).
+// Phase 2 adds: Branches (opcode 7'b1100011), ECALL, and
+// precise exception handling for illegal/misaligned accesses.
+// ============================================================
+module id_stage import rv32i_pkg::*; (
+    input  logic        clk,
+    input  logic [31:0] instr,
+    input  logic [4:0]  wb_rd_addr,
+    input  logic [31:0] wb_rd_data,
+    input  logic        wb_rd_we,
+    output logic [4:0]  rs1_addr,
+    output logic [4:0]  rs2_addr,
+    output logic [4:0]  rd_addr,
+    output logic [31:0] rs1_data,
+    output logic [31:0] rs2_data,
+    output logic [31:0] imm,
+    output ctrl_t       ctrl
+);
+
+  logic [6:0] opcode;
+  logic [2:0] funct3;
+  logic [6:0] funct7;
+
+  assign opcode   = instr[6:0];
+  assign funct3   = instr[14:12];
+  assign funct7   = instr[31:25];
+  assign rs1_addr = instr[19:15];
+  assign rs2_addr = instr[24:20];
+  assign rd_addr  = instr[11:7];
+
+  regfile regfile_inst (
+      .clk     (clk),
+      .rs1_addr(rs1_addr),
+      .rs2_addr(rs2_addr),
+      .rs1_data(rs1_data),
+      .rs2_data(rs2_data),
+      .rd_addr (wb_rd_addr),
+      .rd_data (wb_rd_data),
+      .rd_we   (wb_rd_we)
+  );
+
+  logic [31:0] imm_i, imm_s, imm_b, imm_u, imm_j;
+  assign imm_i = {{20{instr[31]}}, instr[31:20]};
+  assign imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
+  assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+  assign imm_u = {instr[31:12], 12'd0};
+  assign imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [31:0] imm_b_phase2_unused;
+  assign imm_b_phase2_unused = imm_b; // Used when Phase 2 branch decode is enabled
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  always_comb begin
+    ctrl = '0;
+    imm  = 32'd0;
+
+    unique case (opcode)
+
+      7'b0110011: begin // R-type
+        ctrl.reg_write = 1'b1;
+        ctrl.opa_sel   = OP_A_RS1;
+        ctrl.opb_sel   = OP_B_RS2;
+        ctrl.wb_sel    = WB_ALU;
+        unique case ({funct7, funct3})
+          {7'b0000000, 3'b000}: ctrl.alu_op = ALU_ADD;
+          {7'b0100000, 3'b000}: ctrl.alu_op = ALU_SUB;
+          {7'b0000000, 3'b111}: ctrl.alu_op = ALU_AND;
+          {7'b0000000, 3'b110}: ctrl.alu_op = ALU_OR;
+          {7'b0000000, 3'b100}: ctrl.alu_op = ALU_XOR;
+          {7'b0000000, 3'b001}: ctrl.alu_op = ALU_SLL;
+          {7'b0000000, 3'b101}: ctrl.alu_op = ALU_SRL;
+          {7'b0100000, 3'b101}: ctrl.alu_op = ALU_SRA;
+          {7'b0000000, 3'b010}: ctrl.alu_op = ALU_SLT;
+          {7'b0000000, 3'b011}: ctrl.alu_op = ALU_SLTU;
+          default: begin
+            ctrl.illegal   = 1'b1;
+            ctrl.reg_write = 1'b0;
+          end
+        endcase
+      end
+
+      7'b0010011: begin // I-type ALU
+        ctrl.reg_write = 1'b1;
+        ctrl.opa_sel   = OP_A_RS1;
+        ctrl.opb_sel   = OP_B_IMM;
+        ctrl.wb_sel    = WB_ALU;
+        imm = imm_i;
+        unique case (funct3)
+          3'b000:  ctrl.alu_op = ALU_ADD;
+          3'b111:  ctrl.alu_op = ALU_AND;
+          3'b110:  ctrl.alu_op = ALU_OR;
+          3'b100:  ctrl.alu_op = ALU_XOR;
+          3'b010:  ctrl.alu_op = ALU_SLT;
+          3'b011:  ctrl.alu_op = ALU_SLTU;
+          3'b001:  ctrl.alu_op = ALU_SLL;
+          3'b101:  ctrl.alu_op = funct7[5] ? ALU_SRA : ALU_SRL;
+          default: begin
+            ctrl.illegal   = 1'b1;
+            ctrl.reg_write = 1'b0;
+          end
+        endcase
+      end
+
+      7'b0000011: begin // Loads
+        if (funct3 == 3'b000 || funct3 == 3'b001 || funct3 == 3'b010 ||
+            funct3 == 3'b100 || funct3 == 3'b101) begin
+          ctrl.reg_write    = 1'b1;
+          ctrl.mem_read     = 1'b1;
+          ctrl.opa_sel      = OP_A_RS1;
+          ctrl.opb_sel      = OP_B_IMM;
+          ctrl.alu_op       = ALU_ADD;
+          ctrl.wb_sel       = WB_MEM;
+          ctrl.mem_size     = funct3[1:0];
+          ctrl.mem_unsigned = funct3[2];
+          imm = imm_i;
+        end else begin
+          ctrl.illegal = 1'b1;
+        end
+      end
+
+      7'b0100011: begin // Stores
+        if (funct3 == 3'b000 || funct3 == 3'b001 || funct3 == 3'b010) begin
+          ctrl.mem_write = 1'b1;
+          ctrl.opa_sel   = OP_A_RS1;
+          ctrl.opb_sel   = OP_B_IMM;
+          ctrl.alu_op    = ALU_ADD;
+          ctrl.mem_size  = funct3[1:0];
+          imm = imm_s;
+        end else begin
+          ctrl.illegal = 1'b1;
+        end
+      end
+
+      7'b0110111: begin // LUI
+        ctrl.reg_write = 1'b1;
+        ctrl.opb_sel   = OP_B_IMM;
+        ctrl.alu_op    = ALU_LUI;
+        ctrl.wb_sel    = WB_ALU;
+        imm = imm_u;
+      end
+
+      7'b0010111: begin // AUIPC
+        ctrl.reg_write = 1'b1;
+        ctrl.opa_sel   = OP_A_PC;
+        ctrl.opb_sel   = OP_B_IMM;
+        ctrl.alu_op    = ALU_ADD;
+        ctrl.wb_sel    = WB_ALU;
+        imm = imm_u;
+      end
+
+      7'b1101111: begin // JAL
+        ctrl.reg_write = 1'b1;
+        ctrl.is_jump   = 1'b1;
+        ctrl.opa_sel   = OP_A_PC;
+        ctrl.wb_sel    = WB_PC4;
+        imm = imm_j;
+      end
+
+      7'b1100111: begin // JALR
+        ctrl.reg_write = 1'b1;
+        ctrl.is_jump   = 1'b1;
+        ctrl.opa_sel   = OP_A_RS1;
+        ctrl.opb_sel   = OP_B_IMM;
+        ctrl.alu_op    = ALU_ADD;
+        ctrl.wb_sel    = WB_PC4;
+        imm = imm_i;
+      end
+
+      7'b1110011: begin // SYSTEM (EBREAK = halt; ECALL arrives in Phase 2)
+        if (instr == 32'h0010_0073) begin
+          ctrl.is_ebreak = 1'b1;
+        end else if (instr == 32'h0000_0073) begin
+          // Phase 2: set ctrl.is_ecall = 1'b1 and wire exception redirect
+          ctrl.is_ecall  = 1'b1;
+        end else begin
+          ctrl.illegal   = 1'b1;
+        end
+      end
+
+      default: begin
+        // Phase 2: Add 7'b1100011 (Branches: BEQ/BNE/BLT/BGE/BLTU/BGEU)
+        // using imm_b, ctrl.is_branch = 1'b1, and ctrl.branch_funct3 = funct3.
+        ctrl.illegal = 1'b1;
+      end
+    endcase
+  end
+
+endmodule : id_stage
+===== FILE: rtl/ex_stage.sv =====
+// ============================================================
+// ex_stage.sv — ALU, forwarding muxes, and JAL/JALR target
+// resolution.
+//
+// fwd_a_sel / fwd_b_sel encodings (from hazard_unit.sv):
+//   2'b00 = no forwarding (use ID/EX register value)
+//   2'b01 = forward from EX/MEM stage
+//   2'b10 = forward from MEM/WB stage
+// ============================================================
+module ex_stage import rv32i_pkg::*; (
+    input  ctrl_t       ctrl,
+    input  logic [31:0] pc,
+    input  logic [31:0] rs1_data,
+    input  logic [31:0] rs2_data,
+    input  logic [31:0] imm,
+    input  logic [1:0]  fwd_a_sel,
+    input  logic [1:0]  fwd_b_sel,
+    input  logic [31:0] fwd_exmem_data,
+    input  logic [31:0] fwd_memwb_data,
+    output logic [31:0] alu_result,
+    output logic [31:0] store_data,
+    output logic [31:0] jump_target,
+    output logic        jump_taken
+);
+
+  logic [31:0] rs1_fwd, rs2_fwd;
+  logic [31:0] op_a, op_b;
+
+  always_comb begin
+    unique case (fwd_a_sel)
+      2'b01:   rs1_fwd = fwd_exmem_data;
+      2'b10:   rs1_fwd = fwd_memwb_data;
+      default: rs1_fwd = rs1_data;
+    endcase
+    unique case (fwd_b_sel)
+      2'b01:   rs2_fwd = fwd_exmem_data;
+      2'b10:   rs2_fwd = fwd_memwb_data;
+      default: rs2_fwd = rs2_data;
+    endcase
+  end
+
+  assign store_data = rs2_fwd;
+
+  always_comb begin
+    op_a = (ctrl.opa_sel == OP_A_PC)  ? pc  : rs1_fwd;
+    op_b = (ctrl.opb_sel == OP_B_IMM) ? imm : rs2_fwd;
+  end
+
+  alu alu_inst (
+      .op    (ctrl.alu_op),
+      .a     (op_a),
+      .b     (op_b),
+      .result(alu_result)
+  );
+
+  // JAL target  = PC + imm
+  // JALR target = (rs1 + imm) & ~1
+  // Phase 2: Add branch comparator using rs1_fwd, rs2_fwd, ctrl.branch_funct3
+  always_comb begin
+    jump_taken = ctrl.is_jump;
+    if (ctrl.opa_sel == OP_A_RS1) jump_target = (rs1_fwd + imm) & ~32'd1;
+    else                          jump_target = pc + imm;
+  end
+
+endmodule : ex_stage
+===== FILE: rtl/mem_stage.sv =====
+// ============================================================
+// mem_stage.sv — Data memory stage.
+// Phase 3: Insert rtl/cache.sv and rtl/tlb.sv in front of dmem.
+// ============================================================
+module mem_stage import rv32i_pkg::*; (
+    input  logic        clk,
+    input  logic        valid,
+    input  ctrl_t       ctrl,
+    input  logic [31:0] alu_result,   // Byte address
+    input  logic [31:0] store_data,
+    output logic [31:0] mem_rdata
+);
+
+  dmem #(.BYTES(16384)) dmem_inst (
+      .clk        (clk),
+      .addr       (alu_result),
+      .wdata      (store_data),
+      .we         (valid && ctrl.mem_write),
+      .size       (ctrl.mem_size),
+      .is_unsigned(ctrl.mem_unsigned),
+      .rdata      (mem_rdata)
+  );
+
+endmodule : mem_stage
+===== FILE: rtl/core_top.sv =====
+// ============================================================
+// core_top.sv — 5-stage in-order RV32I pipeline top level.
+//
+// Retirement is observed by tb/tb_core.sv via hierarchical
+// references into the MEM/WB registers (memwb_*_q). Do not
+// rename those signals without updating tb/tb_core.sv.
+// ============================================================
+module core_top import rv32i_pkg::*; (
+    input logic clk,
+    input logic rst_n
+);
+
+  // ================= IF =================
+  logic [31:0] if_pc, if_instr;
+  logic        stall_if, stall_id, bubble_ex;
+  logic        jump_taken_ex;
+  logic [31:0] jump_target_ex;
+
+  if_stage if_stage_inst (
+      .clk           (clk),
+      .rst_n         (rst_n),
+      .stall         (stall_if),
+      .pc_sel_jump   (jump_taken_ex),
+      .pc_jump_target(jump_target_ex),
+      .pc_out        (if_pc),
+      .instr_out     (if_instr)
+  );
+
+  // ============== IF/ID register ==============
+  logic        ifid_valid_q;
+  logic [31:0] ifid_pc_q, ifid_instr_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ifid_valid_q <= 1'b0;
+      ifid_pc_q    <= 32'd0;
+      ifid_instr_q <= 32'h0000_0013; // NOP
+    end else if (jump_taken_ex) begin
+      ifid_valid_q <= 1'b0;
+      ifid_pc_q    <= 32'd0;
+      ifid_instr_q <= 32'h0000_0013;
+    end else if (!stall_id) begin
+      ifid_valid_q <= 1'b1;
+      ifid_pc_q    <= if_pc;
+      ifid_instr_q <= if_instr;
+    end
+  end
+
+  // ================= ID =================
+  logic [4:0]  id_rs1_addr, id_rs2_addr, id_rd_addr;
+  logic [31:0] id_rs1_data, id_rs2_data, id_imm;
+  ctrl_t       id_ctrl;
+
+  logic [4:0]  wb_rd_addr;
+  logic [31:0] wb_rd_data;
+  logic        wb_rd_we;
+
+  id_stage id_stage_inst (
+      .clk       (clk),
+      .instr     (ifid_instr_q),
+      .wb_rd_addr(wb_rd_addr),
+      .wb_rd_data(wb_rd_data),
+      .wb_rd_we  (wb_rd_we),
+      .rs1_addr  (id_rs1_addr),
+      .rs2_addr  (id_rs2_addr),
+      .rd_addr   (id_rd_addr),
+      .rs1_data  (id_rs1_data),
+      .rs2_data  (id_rs2_data),
+      .imm       (id_imm),
+      .ctrl      (id_ctrl)
+  );
+
+  // ============== ID/EX register ==============
+  logic        idex_valid_q;
+  logic [31:0] idex_pc_q, idex_rs1_q, idex_rs2_q, idex_imm_q;
+  logic [4:0]  idex_rs1_addr_q, idex_rs2_addr_q, idex_rd_addr_q;
+  ctrl_t       idex_ctrl_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      idex_valid_q    <= 1'b0;
+      idex_ctrl_q     <= '0;
+      idex_pc_q       <= 32'd0;
+      idex_rs1_q      <= 32'd0;
+      idex_rs2_q      <= 32'd0;
+      idex_imm_q      <= 32'd0;
+      idex_rs1_addr_q <= 5'd0;
+      idex_rs2_addr_q <= 5'd0;
+      idex_rd_addr_q  <= 5'd0;
+    end else if (jump_taken_ex || bubble_ex) begin
+      idex_valid_q    <= 1'b0;
+      idex_ctrl_q     <= '0;
+      idex_pc_q       <= 32'd0;
+      idex_rs1_q      <= 32'd0;
+      idex_rs2_q      <= 32'd0;
+      idex_imm_q      <= 32'd0;
+      idex_rs1_addr_q <= 5'd0;
+      idex_rs2_addr_q <= 5'd0;
+      idex_rd_addr_q  <= 5'd0;
+    end else begin
+      idex_valid_q    <= ifid_valid_q;
+      idex_ctrl_q     <= ifid_valid_q ? id_ctrl : '0;
+      idex_pc_q       <= ifid_pc_q;
+      idex_rs1_q      <= id_rs1_data;
+      idex_rs2_q      <= id_rs2_data;
+      idex_imm_q      <= id_imm;
+      idex_rs1_addr_q <= id_rs1_addr;
+      idex_rs2_addr_q <= id_rs2_addr;
+      idex_rd_addr_q  <= id_rd_addr;
+    end
+  end
+
+  // ================= EX =================
+  logic [31:0] ex_alu_result, ex_store_data;
+  logic [1:0]  fwd_a_sel, fwd_b_sel;
+  logic [31:0] exmem_alu_result_q, exmem_pc4_q, exmem_fwd_data, memwb_wb_data_q;
+  ctrl_t       exmem_ctrl_q;
+
+  // Forward PC+4 for JAL/JALR, otherwise ALU result
+  assign exmem_fwd_data = (exmem_ctrl_q.wb_sel == WB_PC4) ? exmem_pc4_q : exmem_alu_result_q;
+
+  ex_stage ex_stage_inst (
+      .ctrl          (idex_ctrl_q),
+      .pc            (idex_pc_q),
+      .rs1_data      (idex_rs1_q),
+      .rs2_data      (idex_rs2_q),
+      .imm           (idex_imm_q),
+      .fwd_a_sel     (fwd_a_sel),
+      .fwd_b_sel     (fwd_b_sel),
+      .fwd_exmem_data(exmem_fwd_data),
+      .fwd_memwb_data(memwb_wb_data_q),
+      .alu_result    (ex_alu_result),
+      .store_data    (ex_store_data),
+      .jump_target   (jump_target_ex),
+      .jump_taken    (jump_taken_ex)
+  );
+
+  // ============== EX/MEM register ==============
+  logic        exmem_valid_q;
+  logic [31:0] exmem_store_data_q;
+  logic [4:0]  exmem_rd_addr_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      exmem_valid_q      <= 1'b0;
+      exmem_ctrl_q       <= '0;
+      exmem_alu_result_q <= 32'd0;
+      exmem_store_data_q <= 32'd0;
+      exmem_pc4_q        <= 32'd0;
+      exmem_rd_addr_q    <= 5'd0;
+    end else begin
+      exmem_valid_q      <= idex_valid_q;
+      exmem_ctrl_q       <= idex_ctrl_q;
+      exmem_alu_result_q <= ex_alu_result;
+      exmem_store_data_q <= ex_store_data;
+      exmem_pc4_q        <= idex_pc_q + 32'd4;
+      exmem_rd_addr_q    <= idex_rd_addr_q;
+    end
+  end
+
+  // ================= MEM =================
+  logic [31:0] mem_rdata;
+
+  mem_stage mem_stage_inst (
+      .clk       (clk),
+      .valid     (exmem_valid_q),
+      .ctrl      (exmem_ctrl_q),
+      .alu_result(exmem_alu_result_q),
+      .store_data(exmem_store_data_q),
+      .mem_rdata (mem_rdata)
+  );
+
+  // ============== MEM/WB register ==============
+  logic        memwb_valid_q;
+  ctrl_t       memwb_ctrl_q;
+  logic [31:0] memwb_alu_result_q, memwb_mem_rdata_q, memwb_pc4_q;
+  logic [31:0] memwb_store_addr_q, memwb_store_data_q;
+  logic [4:0]  memwb_rd_addr_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      memwb_valid_q       <= 1'b0;
+      memwb_ctrl_q        <= '0;
+      memwb_alu_result_q  <= 32'd0;
+      memwb_mem_rdata_q   <= 32'd0;
+      memwb_pc4_q         <= 32'd0;
+      memwb_rd_addr_q     <= 5'd0;
+      memwb_store_addr_q  <= 32'd0;
+      memwb_store_data_q  <= 32'd0;
+    end else begin
+      memwb_valid_q       <= exmem_valid_q;
+      memwb_ctrl_q        <= exmem_ctrl_q;
+      memwb_alu_result_q  <= exmem_alu_result_q;
+      memwb_mem_rdata_q   <= mem_rdata;
+      memwb_pc4_q         <= exmem_pc4_q;
+      memwb_rd_addr_q     <= exmem_rd_addr_q;
+      memwb_store_addr_q  <= exmem_alu_result_q;
+      memwb_store_data_q  <= exmem_store_data_q;
+    end
+  end
+
+  // ================= WB =================
+  wb_stage wb_stage_inst (
+      .ctrl      (memwb_ctrl_q),
+      .alu_result(memwb_alu_result_q),
+      .mem_rdata (memwb_mem_rdata_q),
+      .pc_plus4  (memwb_pc4_q),
+      .wb_data   (memwb_wb_data_q)
+  );
+
+  assign wb_rd_addr = memwb_rd_addr_q;
+  assign wb_rd_data = memwb_wb_data_q;
+  assign wb_rd_we   = memwb_valid_q && memwb_ctrl_q.reg_write;
+
+  // ================= Hazard Unit =================
+  hazard_unit hazard_unit_inst (
+      .id_rs1_addr    (id_rs1_addr),
+      .id_rs2_addr    (id_rs2_addr),
+      .idex_rs1_addr  (idex_rs1_addr_q),
+      .idex_rs2_addr  (idex_rs2_addr_q),
+      .idex_rd_addr   (idex_rd_addr_q),
+      .idex_mem_read  (idex_valid_q && idex_ctrl_q.mem_read),
+      .exmem_rd_addr  (exmem_rd_addr_q),
+      .exmem_reg_write(exmem_valid_q && exmem_ctrl_q.reg_write),
+      .memwb_rd_addr  (memwb_rd_addr_q),
+      .memwb_reg_write(memwb_valid_q && memwb_ctrl_q.reg_write),
+      .fwd_a_sel      (fwd_a_sel),
+      .fwd_b_sel      (fwd_b_sel),
+      .stall_if       (stall_if),
+      .stall_id       (stall_id),
+      .bubble_ex      (bubble_ex)
+  );
+
+endmodule : core_top
+===== FILE: tb/tb_core.sv =====
+// ============================================================
+// tb_core.sv — Verilator 5+ self-checking testbench harness.
+//
+// Loads a .hex program into instruction memory, dumps waveforms
+// to dump.vcd, writes retirement traces to retire_log.txt, and
+// halts cleanly when EBREAK retires (or after MAX_CYCLES).
+//
+// Log format (matches sw/golden_model.py):
+//   <pc_hex> R <rd_dec> <wdata_hex>          (reg writes, rd != 0)
+//   <pc_hex> M <addr_hex> <data_hex> <size>  (stores)
+// ============================================================
+`timescale 1ns/1ps
+
+module tb_core;
+
+  logic clk   = 1'b0;
+  logic rst_n = 1'b0;
+
+  core_top dut (
+      .clk  (clk),
+      .rst_n(rst_n)
+  );
+
+  always #5 clk <= ~clk;
+
+  integer trace_fd;
+  string  program_hex;
+  int     max_cycles;
+  int     cycle_count = 0;
+
+  initial begin
+    if (!$value$plusargs("PROGRAM=%s", program_hex))
+      program_hex = "tb/programs/sample_hazards.hex";
+    if (!$value$plusargs("MAX_CYCLES=%d", max_cycles))
+      max_cycles = 1000;
+
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb_core);
+
+    $readmemh(program_hex, dut.if_stage_inst.imem_inst.mem);
+
+    trace_fd = $fopen("retire_log.txt", "w");
+    if (trace_fd == 0) begin
+      $fatal(1, "ERROR: could not open retire_log.txt for writing");
+    end
+
+    rst_n = 1'b0;
+    repeat (2) @(posedge clk);
+    rst_n = 1'b1;
+
+    while (cycle_count < max_cycles) begin
+      @(posedge clk);
+      cycle_count++;
+    end
+
+    $fclose(trace_fd);
+    $display("tb_core: reached MAX_CYCLES (%0d) on %s", max_cycles, program_hex);
+    $finish;
+  end
+
+  logic [31:0] retire_pc;
+  assign retire_pc = dut.memwb_pc4_q - 32'd4;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      // Held in reset: no trace logging
+    end else if (dut.memwb_valid_q) begin
+      if (dut.memwb_ctrl_q.is_ebreak) begin
+        $fclose(trace_fd);
+        $display("tb_core: EBREAK retired at PC=0x%08h after %0d cycles (%s)",
+                 retire_pc, cycle_count, program_hex);
+        $finish;
+      end else if (dut.memwb_ctrl_q.reg_write && (dut.memwb_rd_addr_q != 5'd0)) begin
+        $fdisplay(trace_fd, "%08h R %0d %08h",
+                  retire_pc, dut.memwb_rd_addr_q, dut.memwb_wb_data_q);
+      end else if (dut.memwb_ctrl_q.mem_write) begin
+        $fdisplay(trace_fd, "%08h M %08h %08h %0d",
+                  retire_pc, dut.memwb_store_addr_q, dut.memwb_store_data_q,
+                  dut.memwb_ctrl_q.mem_size);
+      end
+    end
+  end
+
+endmodule : tb_core
+===== FILE: tb/programs/sample_branch.s =====
+# ============================================================
+# sample_branch.s — Phase 2 sample program (loop with branch)
+# Computes sum(1..5) = 15 in x3.
+# Note: Requires Phase 2 branch support in RTL to pass!
+# ============================================================
+    addi x1, x0, 1        # i = 1
+    addi x2, x0, 6        # limit = 6
+    addi x3, x0, 0        # sum = 0
+loop:
+    add  x3, x3, x1       # sum += i
+    addi x1, x1, 1        # i++
+    bne  x1, x2, loop     # if (i != 6) goto loop
+    sw   x3, 4(x0)        # mem[4] = 15
+    ebreak
+===== FILE: sw/golden_model.py =====
+#!/usr/bin/env python3
+"""
+golden_model.py — Expanded RV32I reference simulator (Phases 1–3).
+
+Executes a $readmemh-format .hex program starting at PC = 0x0 and
+writes a retirement trace in the exact format produced by tb/tb_core.sv:
+
+    <pc_hex> R <rd_dec> <wdata_hex>          (register writes, rd != 0)
+    <pc_hex> M <addr_hex> <data_hex> <size>  (stores: 0=byte, 1=half, 2=word)
+
+Supported ISA (all phases):
+  - Phase 1: R-type, I-type ALU, loads, stores, LUI, AUIPC, JAL, JALR, EBREAK
+  - Phase 2: Branches (BEQ, BNE, BLT, BGE, BLTU, BGEU) and precise traps
+             (ECALL, illegal instruction, misaligned load/store) redirecting
+             to --trap-vector (optional; default stops on trap).
+  - Phase 3: Cache & TLB timing do not change architectural retirement order,
+             so the same golden trace validates Phase 3 functional correctness.
+
+Usage:
+    python3 sw/golden_model.py <program.hex> [--max-instrs N] [--out FILE] [--trap-vector 0x100]
+"""
+
+import argparse
+import sys
+
+
+def sext(value: int, bits: int) -> int:
+    sign_bit = 1 << (bits - 1)
+    return (value & (sign_bit - 1)) - (value & sign_bit)
+
+
+def to_u32(value: int) -> int:
+    return value & 0xFFFFFFFF
+
+
+class Halt(Exception):
+    pass
+
+
+class Trap(Exception):
+    def __init__(self, cause: str, pc: int):
+        super().__init__(f"{cause} at PC=0x{pc:08x}")
+        self.cause = cause
+        self.pc = pc
+
+
+class RV32ICore:
+    def __init__(self, program_words, trap_vector=None):
+        self.imem = program_words
+        self.mem = bytearray(16384)
+        self.regs = [0] * 32
+        self.pc = 0
+        self.trap_vector = trap_vector
+        self.log_lines = []
+
+    def fetch(self):
+        if self.pc % 4 != 0:
+            raise Trap("instruction address misaligned", self.pc)
+        idx = self.pc // 4
+        if idx < 0 or idx >= len(self.imem):
+            raise Halt(f"PC 0x{self.pc:08x} past end of program")
+        return self.imem[idx]
+
+    def read_reg(self, r):
+        return 0 if r == 0 else self.regs[r]
+
+    def write_reg(self, r, value):
+        if r != 0:
+            self.regs[r] = to_u32(value)
+
+    def load(self, addr, size, is_unsigned):
+        addr = to_u32(addr)
+        nbytes = {0: 1, 1: 2, 2: 4}[size]
+        if addr % nbytes != 0:
+            raise Trap(f"load address misaligned (0x{addr:08x})", self.pc)
+        raw = int.from_bytes(self.mem[addr:addr + nbytes], "little")
+        if is_unsigned or nbytes == 4:
+            return raw
+        return to_u32(sext(raw, nbytes * 8))
+
+    def store(self, addr, size, value):
+        addr = to_u32(addr)
+        nbytes = {0: 1, 1: 2, 2: 4}[size]
+        if addr % nbytes != 0:
+            raise Trap(f"store address misaligned (0x{addr:08x})", self.pc)
+        self.mem[addr:addr + nbytes] = to_u32(value).to_bytes(nbytes, "little")
+
+    def log_reg_write(self, pc, rd, value):
+        if rd != 0:
+            self.log_lines.append(f"{pc:08x} R {rd} {to_u32(value):08x}")
+
+    def log_mem_write(self, pc, addr, value, size):
+        self.log_lines.append(f"{pc:08x} M {addr:08x} {to_u32(value):08x} {size}")
+
+    def step(self):
+        instr = self.fetch()
+        pc = self.pc
+        opcode = instr & 0x7F
+        rd = (instr >> 7) & 0x1F
+        funct3 = (instr >> 12) & 0x7
+        rs1 = (instr >> 15) & 0x1F
+        rs2 = (instr >> 20) & 0x1F
+        funct7 = (instr >> 25) & 0x7F
+
+        imm_i = sext(instr >> 20, 12)
+        imm_s = sext(((instr >> 25) << 5) | ((instr >> 7) & 0x1F), 12)
+        imm_b = sext(
+            ((instr >> 31) << 12)
+            | (((instr >> 7) & 0x1) << 11)
+            | (((instr >> 25) & 0x3F) << 5)
+            | (((instr >> 8) & 0xF) << 1),
+            13,
+        )
+        imm_u = instr & 0xFFFFF000
+        imm_j = sext(
+            ((instr >> 31) << 20)
+            | (((instr >> 21) & 0x3FF) << 1)
+            | (((instr >> 20) & 0x1) << 11)
+            | (((instr >> 12) & 0xFF) << 12),
+            21,
+        )
+
+        next_pc = to_u32(pc + 4)
+
+        if opcode == 0b0110011:  # R-type
+            a, b = self.read_reg(rs1), self.read_reg(rs2)
+            ops = {
+                (0x00, 0x0): lambda: to_u32(a + b),
+                (0x20, 0x0): lambda: to_u32(a - b),
+                (0x00, 0x7): lambda: a & b,
+                (0x00, 0x6): lambda: a | b,
+                (0x00, 0x4): lambda: a ^ b,
+                (0x00, 0x1): lambda: to_u32(a << (b & 0x1F)),
+                (0x00, 0x5): lambda: a >> (b & 0x1F),
+                (0x20, 0x5): lambda: to_u32(sext(a, 32) >> (b & 0x1F)),
+                (0x00, 0x2): lambda: int(sext(a, 32) < sext(b, 32)),
+                (0x00, 0x3): lambda: int(a < b),
+            }
+            if (funct7, funct3) not in ops:
+                raise Trap(f"illegal R-type ({funct7:#x}, {funct3:#x})", pc)
+            result = ops[(funct7, funct3)]()
+            self.write_reg(rd, result)
+            self.log_reg_write(pc, rd, result)
+
+        elif opcode == 0b0010011:  # I-type ALU
+            a = self.read_reg(rs1)
+            shamt = imm_i & 0x1F
+            ops = {
+                0x0: lambda: to_u32(a + imm_i),
+                0x7: lambda: a & to_u32(imm_i),
+                0x6: lambda: a | to_u32(imm_i),
+                0x4: lambda: a ^ to_u32(imm_i),
+                0x2: lambda: int(sext(a, 32) < imm_i),
+                0x3: lambda: int(a < to_u32(imm_i)),
+                0x1: lambda: to_u32(a << shamt),
+                0x5: lambda: (a >> shamt) if (funct7 & 0x20) == 0
+                             else to_u32(sext(a, 32) >> shamt),
+            }
+            if funct3 not in ops:
+                raise Trap(f"illegal I-type funct3={funct3}", pc)
+            result = ops[funct3]()
+            self.write_reg(rd, result)
+            self.log_reg_write(pc, rd, result)
+
+        elif opcode == 0b0000011:  # Loads
+            addr = to_u32(self.read_reg(rs1) + imm_i)
+            size = funct3 & 0x3
+            is_unsigned = bool(funct3 & 0x4)
+            if funct3 not in (0, 1, 2, 4, 5):
+                raise Trap(f"illegal load funct3={funct3}", pc)
+            value = self.load(addr, size, is_unsigned)
+            self.write_reg(rd, value)
+            self.log_reg_write(pc, rd, value)
+
+        elif opcode == 0b0100011:  # Stores
+            addr = to_u32(self.read_reg(rs1) + imm_s)
+            size = funct3 & 0x3
+            if funct3 not in (0, 1, 2):
+                raise Trap(f"illegal store funct3={funct3}", pc)
+            value = self.read_reg(rs2)
+            self.store(addr, size, value)
+            self.log_mem_write(pc, addr, value, size)
+
+        elif opcode == 0b1100011:  # Branches (Phase 2)
+            a, b = self.read_reg(rs1), self.read_reg(rs2)
+            conds = {
+                0x0: a == b,                          # BEQ
+                0x1: a != b,                          # BNE
+                0x4: sext(a, 32) < sext(b, 32),       # BLT
+                0x5: sext(a, 32) >= sext(b, 32),      # BGE
+                0x6: a < b,                           # BLTU
+                0x7: a >= b,                          # BGEU
+            }
+            if funct3 not in conds:
+                raise Trap(f"illegal branch funct3={funct3}", pc)
+            if conds[funct3]:
+                next_pc = to_u32(pc + imm_b)
+
+        elif opcode == 0b0110111:  # LUI
+            self.write_reg(rd, imm_u)
+            self.log_reg_write(pc, rd, imm_u)
+
+        elif opcode == 0b0010111:  # AUIPC
+            result = to_u32(pc + imm_u)
+            self.write_reg(rd, result)
+            self.log_reg_write(pc, rd, result)
+
+        elif opcode == 0b1101111:  # JAL
+            self.write_reg(rd, next_pc)
+            self.log_reg_write(pc, rd, next_pc)
+            next_pc = to_u32(pc + imm_j)
+
+        elif opcode == 0b1100111:  # JALR
+            target = to_u32((self.read_reg(rs1) + imm_i) & ~1)
+            self.write_reg(rd, next_pc)
+            self.log_reg_write(pc, rd, next_pc)
+            next_pc = target
+
+        elif opcode == 0b1110011:  # SYSTEM
+            if instr == 0x00100073:  # EBREAK
+                raise Halt(f"EBREAK at PC=0x{pc:08x}")
+            if instr == 0x00000073:  # ECALL
+                raise Trap("ECALL", pc)
+            raise Trap(f"illegal SYSTEM instr 0x{instr:08x}", pc)
+
+        else:
+            raise Trap(f"illegal opcode {opcode:#09b}", pc)
+
+        self.pc = next_pc
+
+
+def load_hex(path):
+    words = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("//") or line.startswith("#"):
+                continue
+            words.append(int(line, 16))
+    return words
+
+
+def main():
+    parser = argparse.ArgumentParser(description="RV32I Golden Reference Simulator")
+    parser.add_argument("program", help="Path to .hex program file")
+    parser.add_argument("--max-instrs", type=int, default=1000)
+    parser.add_argument("--out", default="golden_log.txt")
+    parser.add_argument("--trap-vector", type=lambda x: int(x, 0), default=None,
+                        help="Optional hex handler PC on trap (Phase 2)")
+    args = parser.parse_args()
+
+    program = load_hex(args.program)
+    core = RV32ICore(program, trap_vector=args.trap_vector)
+
+    for _ in range(args.max_instrs):
+        try:
+            core.step()
+        except Halt as h:
+            print(f"golden_model: halted ({h})")
+            break
+        except Trap as t:
+            if core.trap_vector is not None:
+                core.pc = core.trap_vector
+            else:
+                print(f"golden_model: trap ({t})", file=sys.stderr)
+                break
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write("\n".join(core.log_lines))
+        if core.log_lines:
+            f.write("\n")
+
+    print(f"golden_model: {len(core.log_lines)} retirements written to {args.out}")
+
+
+if __name__ == "__main__":
+    main()
+===== FILE: sw/asm.py =====
+#!/usr/bin/env python3
+"""
+asm.py — Lightweight standalone RV32I assembler (.s -> .hex).
+
+No external riscv-gcc toolchain required. Supports:
+  - Full RV32I base ISA:
+      R-type: add, sub, and, or, xor, sll, srl, sra, slt, sltu
+      I-type: addi, andi, ori, xori, slti, sltiu, slli, srli, srai
+      Loads : lb, lh, lw, lbu, lhu
+      Stores: sb, sh, sw
+      Branch: beq, bne, blt, bge, bltu, bgeu
+      Upper : lui, auipc
+      Jumps : jal, jalr
+      System: ecall, ebreak
+  - Common pseudo-instructions:
+      nop, mv rd, rs1, li rd, imm, j label, jr rs1, ret
+  - ABI register aliases (zero, ra, sp, t0-t6, s0-s11, a0-a7, etc.)
+  - Labels (e.g., `loop:`), `#` and `//` comments, `.word 0x...`
+
+Usage:
+    python3 sw/asm.py tb/programs/sample_hazards.s -o tb/programs/sample_hazards.hex
+"""
+
+import argparse
+import re
+import sys
+
+ABI_REGS = {
+    "zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
+    "t0": 5, "t1": 6, "t2": 7,
+    "s0": 8, "fp": 8, "s1": 9,
+    "a0": 10, "a1": 11, "a2": 12, "a3": 13, "a4": 14, "a5": 15, "a6": 16, "a7": 17,
+    "s2": 18, "s3": 19, "s4": 20, "s5": 21, "s6": 22, "s7": 23,
+    "s8": 24, "s9": 25, "s10": 26, "s11": 27,
+    "t3": 28, "t4": 29, "t5": 30, "t6": 31,
+}
+
+
+def parse_reg(tok: str) -> int:
+    t = tok.strip().lower()
+    if t in ABI_REGS:
+        return ABI_REGS[t]
+    if t.startswith("x") and t[1:].isdigit():
+        idx = int(t[1:])
+        if 0 <= idx <= 31:
+            return idx
+    raise ValueError(f"Invalid register: '{tok}'")
+
+
+def parse_imm(tok: str, labels: dict, pc: int) -> int:
+    t = tok.strip()
+    if t in labels:
+        return labels[t] - pc
+    return int(t, 0)
+
+
+def parse_mem_operand(tok: str):
+    m = re.match(r"^\s*([^()]+)\(\s*([^()]+)\s*\)\s*$", tok)
+    if not m:
+        raise ValueError(f"Expected offset(rs1), got '{tok}'")
+    return int(m.group(1).strip(), 0), parse_reg(m.group(2))
+
+
+def enc_r(opcode, rd, funct3, rs1, rs2, funct7):
+    return ((funct7 & 0x7F) << 25) | ((rs2 & 0x1F) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+def enc_i(opcode, rd, funct3, rs1, imm):
+    return ((imm & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+def enc_s(opcode, funct3, rs1, rs2, imm):
+    imm11_5 = (imm >> 5) & 0x7F
+    imm4_0 = imm & 0x1F
+    return (imm11_5 << 25) | ((rs2 & 0x1F) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | (imm4_0 << 7) | (opcode & 0x7F)
+
+
+def enc_b(opcode, funct3, rs1, rs2, imm):
+    if imm % 2 != 0:
+        raise ValueError(f"Branch offset must be even, got {imm}")
+    b12 = (imm >> 12) & 0x1
+    b10_5 = (imm >> 5) & 0x3F
+    b4_1 = (imm >> 1) & 0xF
+    b11 = (imm >> 11) & 0x1
+    return (b12 << 31) | (b10_5 << 25) | ((rs2 & 0x1F) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | (b4_1 << 8) | (b11 << 7) | (opcode & 0x7F)
+
+
+def enc_u(opcode, rd, imm):
+    return (imm & 0xFFFFF000) | ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+def enc_j(opcode, rd, imm):
+    if imm % 2 != 0:
+        raise ValueError(f"JAL offset must be even, got {imm}")
+    j20 = (imm >> 20) & 0x1
+    j10_1 = (imm >> 1) & 0x3FF
+    j11 = (imm >> 11) & 0x1
+    j19_12 = (imm >> 12) & 0xFF
+    return (j20 << 31) | (j10_1 << 21) | (j11 << 20) | (j19_12 << 12) | \
+           ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+R_OPS = {
+    "add":  (0x0, 0x00), "sub":  (0x0, 0x20),
+    "sll":  (0x1, 0x00), "slt":  (0x2, 0x00), "sltu": (0x3, 0x00),
+    "xor":  (0x4, 0x00), "srl":  (0x5, 0x00), "sra":  (0x5, 0x20),
+    "or":   (0x6, 0x00), "and":  (0x7, 0x00),
+}
+
+I_OPS = {
+    "addi": 0x0, "slti": 0x2, "sltiu": 0x3,
+    "xori": 0x4, "ori":  0x6, "andi":  0x7,
+}
+
+SHIFT_I_OPS = {
+    "slli": (0x1, 0x00), "srli": (0x5, 0x00), "srai": (0x5, 0x20),
+}
+
+LOAD_OPS = {"lb": 0x0, "lh": 0x1, "lw": 0x2, "lbu": 0x4, "lhu": 0x5}
+STORE_OPS = {"sb": 0x0, "sh": 0x1, "sw": 0x2}
+BRANCH_OPS = {"beq": 0x0, "bne": 0x1, "blt": 0x4, "bge": 0x5, "bltu": 0x6, "bgeu": 0x7}
+
+
+def expand_pseudo(op: str, args: list):
+    if op == "nop":
+        return [("addi", ["x0", "x0", "0"])]
+    if op == "mv":
+        return [("addi", [args[0], args[1], "0"])]
+    if op == "j":
+        return [("jal", ["x0", args[0]])]
+    if op == "jr":
+        return [("jalr", ["x0", args[0], "0"])]
+    if op == "ret":
+        return [("jalr", ["x0", "x1", "0"])]
+    if op == "li":
+        rd = args[0]
+        val = int(args[1], 0)
+        if -2048 <= val <= 2047:
+            return [("addi", [rd, "x0", str(val)])]
+        upper = (val + 0x800) & 0xFFFFF000
+        lower = val - upper
+        return [("lui", [rd, hex(upper)]), ("addi", [rd, rd, str(lower)])]
+    return [(op, args)]
+
+
+def assemble(source: str):
+    # Pass 1: strip comments, collect labels, expand pseudo-instructions
+    items = []
+    labels = {}
+    pc = 0
+
+    for lineno, raw_line in enumerate(source.splitlines(), start=1):
+        line = re.sub(r"(#|//).*$", "", raw_line).strip()
+        if not line:
+            continue
+        while ":" in line:
+            label, rest = line.split(":", 1)
+            label = label.strip()
+            if label in labels:
+                raise ValueError(f"Line {lineno}: duplicate label '{label}'")
+            labels[label] = pc
+            line = rest.strip()
+        if not line:
+            continue
+
+        parts = line.split(None, 1)
+        op = parts[0].lower()
+        args = [a.strip() for a in parts[1].split(",")] if len(parts) > 1 else []
+
+        for eop, eargs in expand_pseudo(op, args):
+            items.append((lineno, pc, eop, eargs))
+            pc += 4
+
+    # Pass 2: encode each instruction
+    words = []
+    for lineno, pc, op, args in items:
+        try:
+            if op == ".word":
+                word = int(args[0], 0) & 0xFFFFFFFF
+            elif op in R_OPS:
+                f3, f7 = R_OPS[op]
+                word = enc_r(0b0110011, parse_reg(args[0]), f3,
+                             parse_reg(args[1]), parse_reg(args[2]), f7)
+            elif op in I_OPS:
+                word = enc_i(0b0010011, parse_reg(args[0]), I_OPS[op],
+                             parse_reg(args[1]), parse_imm(args[2], labels, pc))
+            elif op in SHIFT_I_OPS:
+                f3, f7 = SHIFT_I_OPS[op]
+                shamt = parse_imm(args[2], labels, pc) & 0x1F
+                word = enc_i(0b0010011, parse_reg(args[0]), f3,
+                             parse_reg(args[1]), (f7 << 5) | shamt)
+            elif op in LOAD_OPS:
+                imm, rs1 = parse_mem_operand(args[1])
+                word = enc_i(0b0000011, parse_reg(args[0]), LOAD_OPS[op], rs1, imm)
+            elif op in STORE_OPS:
+                imm, rs1 = parse_mem_operand(args[1])
+                word = enc_s(0b0100011, STORE_OPS[op], rs1, parse_reg(args[0]), imm)
+            elif op in BRANCH_OPS:
+                imm = parse_imm(args[2], labels, pc)
+                word = enc_b(0b1100011, BRANCH_OPS[op],
+                             parse_reg(args[0]), parse_reg(args[1]), imm)
+            elif op == "lui":
+                imm = int(args[1], 0)
+                if imm < 0x100000 and not args[1].lower().startswith("0x"):
+                    imm <<= 12
+                word = enc_u(0b0110111, parse_reg(args[0]), imm)
+            elif op == "auipc":
+                imm = int(args[1], 0)
+                if imm < 0x100000 and not args[1].lower().startswith("0x"):
+                    imm <<= 12
+                word = enc_u(0b0010111, parse_reg(args[0]), imm)
+            elif op == "jal":
+                if len(args) == 1:
+                    rd, target = 1, parse_imm(args[0], labels, pc)
+                else:
+                    rd, target = parse_reg(args[0]), parse_imm(args[1], labels, pc)
+                word = enc_j(0b1101111, rd, target)
+            elif op == "jalr":
+                if len(args) == 2 and "(" in args[1]:
+                    imm, rs1 = parse_mem_operand(args[1])
+                    rd = parse_reg(args[0])
+                else:
+                    rd = parse_reg(args[0])
+                    rs1 = parse_reg(args[1])
+                    imm = parse_imm(args[2], labels, pc)
+                word = enc_i(0b1100111, rd, 0x0, rs1, imm)
+            elif op == "ecall":
+                word = 0x00000073
+            elif op == "ebreak":
+                word = 0x00100073
+            else:
+                raise ValueError(f"Unknown instruction '{op}'")
+        except Exception as exc:
+            raise ValueError(f"Line {lineno} ({op} {', '.join(args)}): {exc}") from exc
+
+        words.append(word & 0xFFFFFFFF)
+
+    return words
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Standalone RV32I assembler (.s -> .hex)")
+    parser.add_argument("input", help="Input assembly file (.s)")
+    parser.add_argument("-o", "--out", help="Output hex file (.hex)")
+    args = parser.parse_args()
+
+    out_path = args.out or re.sub(r"\.s$", ".hex", args.input, flags=re.IGNORECASE)
+    if out_path == args.input:
+        out_path = args.input + ".hex"
+
+    with open(args.input, "r", encoding="utf-8") as f:
+        words = assemble(f.read())
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        for w in words:
+            f.write(f"{w:08x}\n")
+
+    print(f"asm.py: assembled {len(words)} instructions -> {out_path}")
+
+
+if __name__ == "__main__":
+    main()
