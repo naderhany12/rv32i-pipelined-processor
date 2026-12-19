@@ -57,12 +57,32 @@ module tb_core #(
   function automatic void report_stats(input int final_retired, input int final_traps);
     real cpi_val;
     real miss_pct;
+    int  ic_tot, dc_tot, it_tot, dt_tot;
+
     cpi_val  = (final_retired > 0) ? (real'(cycle_count) / real'(final_retired)) : 0.0;
     miss_pct = (bp_total_count > 0) ? (100.0 * real'(bp_miss_count) / real'(bp_total_count)) : 0.0;
+    ic_tot   = int'(dut.icache_hits) + int'(dut.icache_misses);
+    dc_tot   = int'(dut.dcache_hits) + int'(dut.dcache_misses);
+    it_tot   = int'(dut.itlb_hits)   + int'(dut.itlb_misses);
+    dt_tot   = int'(dut.dtlb_hits)   + int'(dut.dtlb_misses);
+
     $display("tb_core: stats bp_mode=%0s cycles=%0d retired=%0d CPI=%.2f branches=%0d mispredicts=%0d miss_rate=%.1f%% traps=%0d",
              (USE_DYNAMIC_BP != 0) ? "dynamic" : "static",
              cycle_count, final_retired, cpi_val,
              bp_total_count, bp_miss_count, miss_pct, final_traps);
+    $display("== Phase 3 Memory Hierarchy Stats ==");
+    $display("  I-Cache: hits=%0d misses=%0d (hit rate=%.1f%%)",
+             dut.icache_hits, dut.icache_misses,
+             (ic_tot > 0) ? (100.0 * real'(dut.icache_hits) / real'(ic_tot)) : 0.0);
+    $display("  D-Cache: hits=%0d misses=%0d (hit rate=%.1f%%)",
+             dut.dcache_hits, dut.dcache_misses,
+             (dc_tot > 0) ? (100.0 * real'(dut.dcache_hits) / real'(dc_tot)) : 0.0);
+    $display("  I-TLB  : hits=%0d misses=%0d (hit rate=%.1f%%)",
+             dut.itlb_hits, dut.itlb_misses,
+             (it_tot > 0) ? (100.0 * real'(dut.itlb_hits) / real'(it_tot)) : 0.0);
+    $display("  D-TLB  : hits=%0d misses=%0d (hit rate=%.1f%%)",
+             dut.dtlb_hits, dut.dtlb_misses,
+             (dt_tot > 0) ? (100.0 * real'(dut.dtlb_hits) / real'(dt_tot)) : 0.0);
   endfunction
 
   initial begin
@@ -106,13 +126,12 @@ module tb_core #(
       bp_miss_count  <= 0;
       trap_count     <= 0;
     end else begin
-      // Count every conditional branch resolved in EX (never stalled)
+      // bp_update_en is gated by !global_stall in core_top so stalled branches count once
       if (dut.bp_update_en)     bp_total_count <= bp_total_count + 1;
       if (dut.bp_mispredict_ex) bp_miss_count  <= bp_miss_count + 1;
 
       if (dut.memwb_valid_q) begin
         if (dut.memwb_exc_valid_q) begin
-          // Precise trap reached MEM/WB: no reg/mem side effect was committed
           trap_count <= trap_count + 1;
           $display("tb_core: TRAP mcause=%0d (%s) at PC=0x%08h (mepc=0x%08h) after %0d cycles (%s)",
                    dut.memwb_exc_cause_q, cause_name(dut.memwb_exc_cause_q),
