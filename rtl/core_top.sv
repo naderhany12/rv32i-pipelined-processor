@@ -1,14 +1,18 @@
 // ============================================================
 // core_top.sv — 5-stage in-order RV32I pipeline top level.
-//
-// Retirement is observed by tb/tb_core.sv via hierarchical
-// references into the MEM/WB registers (memwb_*_q). Do not
-// rename those signals without updating tb/tb_core.sv.
+// Phase 3: Wired with I/D Cache + TLB stall handling (`global_stall`).
 // ============================================================
 module core_top import rv32i_pkg::*; (
     input logic clk,
     input logic rst_n
 );
+
+  // Memory hierarchy stall & performance counters
+  logic        if_stall, mem_stall, global_stall;
+  logic [31:0] icache_hits, icache_misses, itlb_hits, itlb_misses;
+  logic [31:0] dcache_hits, dcache_misses, dtlb_hits, dtlb_misses;
+
+  assign global_stall = if_stall || mem_stall;
 
   // ================= IF =================
   logic [31:0] if_pc, if_instr;
@@ -20,10 +24,16 @@ module core_top import rv32i_pkg::*; (
       .clk           (clk),
       .rst_n         (rst_n),
       .stall         (stall_if),
+      .global_stall  (global_stall),
       .pc_sel_jump   (jump_taken_ex),
       .pc_jump_target(jump_target_ex),
       .pc_out        (if_pc),
-      .instr_out     (if_instr)
+      .instr_out     (if_instr),
+      .if_stall      (if_stall),
+      .icache_hits   (icache_hits),
+      .icache_misses (icache_misses),
+      .itlb_hits     (itlb_hits),
+      .itlb_misses   (itlb_misses)
   );
 
   // ============== IF/ID register ==============
@@ -35,6 +45,8 @@ module core_top import rv32i_pkg::*; (
       ifid_valid_q <= 1'b0;
       ifid_pc_q    <= 32'd0;
       ifid_instr_q <= 32'h0000_0013; // NOP
+    end else if (global_stall) begin
+      // Hold IF/ID during memory hierarchy stall
     end else if (jump_taken_ex) begin
       ifid_valid_q <= 1'b0;
       ifid_pc_q    <= 32'd0;
@@ -87,6 +99,12 @@ module core_top import rv32i_pkg::*; (
       idex_rs1_addr_q <= 5'd0;
       idex_rs2_addr_q <= 5'd0;
       idex_rd_addr_q  <= 5'd0;
+    end else if (global_stall) begin
+      // Hold ID/EX, but capture retiring MEM/WB value before it drains to bubble
+      if (memwb_valid_q && memwb_ctrl_q.reg_write && (memwb_rd_addr_q != 5'd0)) begin
+        if (idex_rs1_addr_q == memwb_rd_addr_q) idex_rs1_q <= memwb_wb_data_q;
+        if (idex_rs2_addr_q == memwb_rd_addr_q) idex_rs2_q <= memwb_wb_data_q;
+      end
     end else if (jump_taken_ex || bubble_ex) begin
       idex_valid_q    <= 1'b0;
       idex_ctrl_q     <= '0;
@@ -116,7 +134,6 @@ module core_top import rv32i_pkg::*; (
   logic [31:0] exmem_alu_result_q, exmem_pc4_q, exmem_fwd_data, memwb_wb_data_q;
   ctrl_t       exmem_ctrl_q;
 
-  // Forward PC+4 for JAL/JALR, otherwise ALU result
   assign exmem_fwd_data = (exmem_ctrl_q.wb_sel == WB_PC4) ? exmem_pc4_q : exmem_alu_result_q;
 
   ex_stage ex_stage_inst (
@@ -148,7 +165,7 @@ module core_top import rv32i_pkg::*; (
       exmem_store_data_q <= 32'd0;
       exmem_pc4_q        <= 32'd0;
       exmem_rd_addr_q    <= 5'd0;
-    end else begin
+    end else if (!global_stall) begin
       exmem_valid_q      <= idex_valid_q;
       exmem_ctrl_q       <= idex_ctrl_q;
       exmem_alu_result_q <= ex_alu_result;
@@ -162,12 +179,19 @@ module core_top import rv32i_pkg::*; (
   logic [31:0] mem_rdata;
 
   mem_stage mem_stage_inst (
-      .clk       (clk),
-      .valid     (exmem_valid_q),
-      .ctrl      (exmem_ctrl_q),
-      .alu_result(exmem_alu_result_q),
-      .store_data(exmem_store_data_q),
-      .mem_rdata (mem_rdata)
+      .clk          (clk),
+      .rst_n        (rst_n),
+      .global_stall (global_stall),
+      .valid        (exmem_valid_q),
+      .ctrl         (exmem_ctrl_q),
+      .alu_result   (exmem_alu_result_q),
+      .store_data   (exmem_store_data_q),
+      .mem_rdata    (mem_rdata),
+      .mem_stall    (mem_stall),
+      .dcache_hits  (dcache_hits),
+      .dcache_misses(dcache_misses),
+      .dtlb_hits    (dtlb_hits),
+      .dtlb_misses  (dtlb_misses)
   );
 
   // ============== MEM/WB register ==============
@@ -179,6 +203,16 @@ module core_top import rv32i_pkg::*; (
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
+      memwb_valid_q       <= 1'b0;
+      memwb_ctrl_q        <= '0;
+      memwb_alu_result_q  <= 32'd0;
+      memwb_mem_rdata_q   <= 32'd0;
+      memwb_pc4_q         <= 32'd0;
+      memwb_rd_addr_q     <= 5'd0;
+      memwb_store_addr_q  <= 32'd0;
+      memwb_store_data_q  <= 32'd0;
+    end else if (global_stall) begin
+      // Drain MEM/WB to bubble so retiring instruction logs only once
       memwb_valid_q       <= 1'b0;
       memwb_ctrl_q        <= '0;
       memwb_alu_result_q  <= 32'd0;

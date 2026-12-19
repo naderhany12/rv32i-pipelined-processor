@@ -1,14 +1,3 @@
-// ============================================================
-// tb_core.sv — Verilator 5+ self-checking testbench harness.
-//
-// Loads a .hex program into instruction memory, dumps waveforms
-// to dump.vcd, writes retirement traces to retire_log.txt, and
-// halts cleanly when EBREAK retires (or after MAX_CYCLES).
-//
-// Log format (matches sw/golden_model.py):
-//   <pc_hex> R <rd_dec> <wdata_hex>          (reg writes, rd != 0)
-//   <pc_hex> M <addr_hex> <data_hex> <size>  (stores)
-// ============================================================
 `timescale 1ns/1ps
 
 module tb_core;
@@ -26,7 +15,8 @@ module tb_core;
   integer trace_fd;
   string  program_hex;
   int     max_cycles;
-  int     cycle_count = 0;
+  int     cycle_count   = 0;
+  int     retired_count = 0;
 
   initial begin
     if (!$value$plusargs("PROGRAM=%s", program_hex))
@@ -65,10 +55,33 @@ module tb_core;
     if (!rst_n) begin
       // Held in reset: no trace logging
     end else if (dut.memwb_valid_q) begin
+      retired_count <= retired_count + 1;
       if (dut.memwb_ctrl_q.is_ebreak) begin
+        int ic_tot, dc_tot, it_tot, dt_tot;
+        int total_ret;
+        total_ret = retired_count + 1;
+        ic_tot = int'(dut.icache_hits) + int'(dut.icache_misses);
+        dc_tot = int'(dut.dcache_hits) + int'(dut.dcache_misses);
+        it_tot = int'(dut.itlb_hits)   + int'(dut.itlb_misses);
+        dt_tot = int'(dut.dtlb_hits)   + int'(dut.dtlb_misses);
+
         $fclose(trace_fd);
         $display("tb_core: EBREAK retired at PC=0x%08h after %0d cycles (%s)",
                  retire_pc, cycle_count, program_hex);
+        $display("== Phase 3 Stats: retired=%0d, CPI=%.2f ==",
+                 total_ret, (total_ret > 0) ? (real'(cycle_count) / real'(total_ret)) : 0.0);
+        $display("  I-Cache: hits=%0d misses=%0d (hit rate=%.1f%%)",
+                 dut.icache_hits, dut.icache_misses,
+                 (ic_tot > 0) ? (100.0 * real'(dut.icache_hits) / real'(ic_tot)) : 0.0);
+        $display("  D-Cache: hits=%0d misses=%0d (hit rate=%.1f%%)",
+                 dut.dcache_hits, dut.dcache_misses,
+                 (dc_tot > 0) ? (100.0 * real'(dut.dcache_hits) / real'(dc_tot)) : 0.0);
+        $display("  I-TLB  : hits=%0d misses=%0d (hit rate=%.1f%%)",
+                 dut.itlb_hits, dut.itlb_misses,
+                 (it_tot > 0) ? (100.0 * real'(dut.itlb_hits) / real'(it_tot)) : 0.0);
+        $display("  D-TLB  : hits=%0d misses=%0d (hit rate=%.1f%%)",
+                 dut.dtlb_hits, dut.dtlb_misses,
+                 (dt_tot > 0) ? (100.0 * real'(dut.dtlb_hits) / real'(dt_tot)) : 0.0);
         $finish;
       end else if (dut.memwb_ctrl_q.reg_write && (dut.memwb_rd_addr_q != 5'd0)) begin
         $fdisplay(trace_fd, "%08h R %0d %08h",
