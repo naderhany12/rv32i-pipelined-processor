@@ -371,4 +371,192 @@ module core_top import rv32i_pkg::*; #(
       .bubble_ex      (bubble_ex)
   );
 
+`ifndef SYNTHESIS
+  // ============================================================
+  // Phase 4 (Bonus): Verilator-Compatible Pipeline Assertions
+  // ============================================================
+  logic [31:0] dbg_next_uid_q;
+  logic [31:0] dbg_ifid_uid_q, dbg_idex_uid_q, dbg_exmem_uid_q, dbg_memwb_uid_q;
+  logic [31:0] dbg_last_retire_uid_q;
+
+  logic        dbg_exc_pending_q;
+  logic        dbg_exc_just_set_q;
+  logic [3:0]  dbg_exc_nonstall_cnt_q;
+  logic [31:0] dbg_exc_exp_mepc_q;
+  logic [3:0]  dbg_exc_exp_cause_q;
+
+  logic        dbg_prev_global_stall_q;
+  logic        dbg_prev_ifid_valid_q;
+  logic [31:0] dbg_prev_ifid_pc_q, dbg_prev_ifid_instr_q;
+  logic        dbg_prev_exmem_valid_q;
+  logic [4:0]  dbg_prev_exmem_rd_q;
+  logic [31:0] dbg_prev_exmem_alu_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      dbg_next_uid_q          <= 32'd1;
+      dbg_ifid_uid_q          <= 32'd0;
+      dbg_idex_uid_q          <= 32'd0;
+      dbg_exmem_uid_q         <= 32'd0;
+      dbg_memwb_uid_q         <= 32'd0;
+      dbg_last_retire_uid_q   <= 32'd0;
+      dbg_exc_pending_q       <= 1'b0;
+      dbg_exc_just_set_q      <= 1'b0;
+      dbg_exc_nonstall_cnt_q  <= 4'd0;
+      dbg_exc_exp_mepc_q      <= 32'd0;
+      dbg_exc_exp_cause_q     <= 4'd0;
+      dbg_prev_global_stall_q <= 1'b0;
+      dbg_prev_ifid_valid_q   <= 1'b0;
+      dbg_prev_ifid_pc_q      <= 32'd0;
+      dbg_prev_ifid_instr_q   <= 32'd0;
+      dbg_prev_exmem_valid_q  <= 1'b0;
+      dbg_prev_exmem_rd_q     <= 5'd0;
+      dbg_prev_exmem_alu_q    <= 32'd0;
+    end else begin
+      // Track unique dynamic instruction IDs (aligned with Phase 3 global_stall)
+      if (!global_stall) begin
+        if (flush_ifid) begin
+          dbg_ifid_uid_q <= 32'd0;
+        end else if (!stall_id) begin
+          dbg_ifid_uid_q <= dbg_next_uid_q;
+          dbg_next_uid_q <= dbg_next_uid_q + 32'd1;
+        end
+
+        if (flush_idex) begin
+          dbg_idex_uid_q <= 32'd0;
+        end else begin
+          dbg_idex_uid_q <= ifid_valid_q ? dbg_ifid_uid_q : 32'd0;
+        end
+
+        dbg_exmem_uid_q <= idex_valid_q  ? dbg_idex_uid_q  : 32'd0;
+        dbg_memwb_uid_q <= exmem_valid_q ? dbg_exmem_uid_q : 32'd0;
+      end else begin
+        // MEM/WB drains to bubble during global_stall
+        dbg_memwb_uid_q <= 32'd0;
+      end
+
+      // Assertion 1: No double-retirement (strictly monotonic dynamic IDs)
+      if (memwb_valid_q) begin
+        assert ((dbg_memwb_uid_q != 32'd0) && (dbg_memwb_uid_q > dbg_last_retire_uid_q))
+          else $fatal(1, "ASSERT FAIL [no_double_retire]: uid=%0d last=%0d pc=0x%08h",
+                      dbg_memwb_uid_q, dbg_last_retire_uid_q, memwb_pc4_q - 32'd4);
+        dbg_last_retire_uid_q <= dbg_memwb_uid_q;
+      end
+
+      // Assertion 2: No forwarding from squashed/invalid slots, trapping slots, or x0
+      if ((fwd_a_sel == 2'b01) || (fwd_b_sel == 2'b01)) begin
+        assert (exmem_valid_q && exmem_ctrl_q.reg_write &&
+                (exmem_rd_addr_q != 5'd0) && !exmem_exc_valid_q)
+          else $fatal(1, "ASSERT FAIL [no_fwd_from_squashed_exmem]: valid=%0b rw=%0b rd=%0d exc=%0b",
+                      exmem_valid_q, exmem_ctrl_q.reg_write, exmem_rd_addr_q, exmem_exc_valid_q);
+      end
+      if ((fwd_a_sel == 2'b10) || (fwd_b_sel == 2'b10)) begin
+        assert (memwb_valid_q && memwb_ctrl_q.reg_write &&
+                (memwb_rd_addr_q != 5'd0) && !memwb_exc_valid_q)
+          else $fatal(1, "ASSERT FAIL [no_fwd_from_squashed_memwb]: valid=%0b rw=%0b rd=%0d exc=%0b",
+                      memwb_valid_q, memwb_ctrl_q.reg_write, memwb_rd_addr_q, memwb_exc_valid_q);
+      end
+
+      // Assertion 3: Bounded exception redirect, CSR latching, and flush (stall-aware)
+      if (!global_stall && trap_ex && !trap_halt_q) begin
+        assert (flush_ifid && flush_idex)
+          else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: trap_ex did not flush IF/ID and ID/EX");
+        if (TRAP_ENABLE_VEC != 0) begin
+          assert (redirect_ex && (redirect_target_ex == TRAP_VECTOR))
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: vector trap did not target TRAP_VECTOR");
+        end else begin
+          assert (stall_if_eff)
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: halt trap did not stall IF");
+        end
+        dbg_exc_pending_q      <= 1'b1;
+        dbg_exc_just_set_q     <= 1'b1;
+        dbg_exc_nonstall_cnt_q <= 4'd0;
+        dbg_exc_exp_mepc_q     <= idex_pc_q;
+        dbg_exc_exp_cause_q    <= ex_exc_cause;
+      end else if (dbg_exc_pending_q) begin
+        if (dbg_exc_just_set_q) begin
+          assert ((mepc_q == dbg_exc_exp_mepc_q) && (mcause_q == {28'd0, dbg_exc_exp_cause_q}))
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: mepc/mcause mismatch");
+          assert (!ifid_valid_q && !idex_valid_q)
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: younger slots not squashed after trap");
+          if (TRAP_ENABLE_VEC != 0) begin
+            assert (if_pc == TRAP_VECTOR)
+              else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: if_pc=0x%08h != TRAP_VECTOR=0x%08h",
+                          if_pc, TRAP_VECTOR);
+          end else begin
+            assert (trap_halt_q)
+              else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: trap_halt_q not set in halt mode");
+          end
+          dbg_exc_just_set_q <= 1'b0;
+        end
+
+        if (memwb_valid_q && memwb_exc_valid_q) begin
+          assert ((dbg_exc_nonstall_cnt_q <= 4'd4) && (memwb_exc_cause_q == dbg_exc_exp_cause_q))
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: trap retire bound/cause failed cnt=%0d",
+                        dbg_exc_nonstall_cnt_q);
+          dbg_exc_pending_q      <= 1'b0;
+          dbg_exc_just_set_q     <= 1'b0;
+          dbg_exc_nonstall_cnt_q <= 4'd0;
+        end else if (!global_stall) begin
+          assert (dbg_exc_nonstall_cnt_q < 4'd4)
+            else $fatal(1, "ASSERT FAIL [bounded_exc_redirect]: trap did not reach WB within 4 non-stall cycles");
+          dbg_exc_nonstall_cnt_q <= dbg_exc_nonstall_cnt_q + 4'd1;
+        end
+      end
+
+      // Assertion 4: Trapping instructions never commit reg/mem side effects
+      if (exmem_valid_q && exmem_exc_valid_q) begin
+        assert (!exmem_ctrl_q.reg_write && !exmem_ctrl_q.mem_write &&
+                !exmem_ctrl_q.mem_read  && (exmem_rd_addr_q == 5'd0))
+          else $fatal(1, "ASSERT FAIL [exc_no_side_effects]: EX/MEM trap leaked control/rd");
+      end
+      if (memwb_valid_q && memwb_exc_valid_q) begin
+        assert (!memwb_ctrl_q.reg_write && !memwb_ctrl_q.mem_write &&
+                !wb_rd_we && (memwb_rd_addr_q == 5'd0))
+          else $fatal(1, "ASSERT FAIL [exc_no_side_effects]: MEM/WB trap leaked write enable");
+      end
+
+      // Assertion 5: Register x0 always reads zero
+      if (id_rs1_addr == 5'd0) begin
+        assert (id_rs1_data == 32'd0)
+          else $fatal(1, "ASSERT FAIL [x0_always_zero]: rs1(x0) read 0x%08h", id_rs1_data);
+      end
+      if (id_rs2_addr == 5'd0) begin
+        assert (id_rs2_data == 32'd0)
+          else $fatal(1, "ASSERT FAIL [x0_always_zero]: rs2(x0) read 0x%08h", id_rs2_data);
+      end
+
+      // Assertion 6: Load-use stall must freeze IF and insert bubble into ID/EX
+      if (stall_id) begin
+        assert (stall_if_eff && flush_idex)
+          else $fatal(1, "ASSERT FAIL [load_use_stall_consistency]: stall_id without stall_if_eff/flush_idex");
+      end
+
+      // Assertion 7: Phase 3 global_stall gates bp_update_en and freezes IF/ID & EX/MEM
+      if (global_stall) begin
+        assert (!bp_update_en)
+          else $fatal(1, "ASSERT FAIL [stall_freeze_and_bp_gate]: bp_update_en active during global_stall");
+      end
+      if (dbg_prev_global_stall_q) begin
+        assert ((ifid_valid_q == dbg_prev_ifid_valid_q) &&
+                (ifid_pc_q    == dbg_prev_ifid_pc_q) &&
+                (ifid_instr_q == dbg_prev_ifid_instr_q))
+          else $fatal(1, "ASSERT FAIL [stall_freeze_and_bp_gate]: IF/ID changed during global_stall");
+        assert ((exmem_valid_q      == dbg_prev_exmem_valid_q) &&
+                (exmem_rd_addr_q    == dbg_prev_exmem_rd_q) &&
+                (exmem_alu_result_q == dbg_prev_exmem_alu_q))
+          else $fatal(1, "ASSERT FAIL [stall_freeze_and_bp_gate]: EX/MEM changed during global_stall");
+      end
+
+      dbg_prev_global_stall_q <= global_stall;
+      dbg_prev_ifid_valid_q   <= ifid_valid_q;
+      dbg_prev_ifid_pc_q      <= ifid_pc_q;
+      dbg_prev_ifid_instr_q   <= ifid_instr_q;
+      dbg_prev_exmem_valid_q  <= exmem_valid_q;
+      dbg_prev_exmem_rd_q     <= exmem_rd_addr_q;
+      dbg_prev_exmem_alu_q    <= exmem_alu_result_q;
+    end
+  end
+`endif
+
 endmodule : core_top

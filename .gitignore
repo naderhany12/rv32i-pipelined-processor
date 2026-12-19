@@ -5,3 +5,7 @@ retire_log.txt
 golden_log.txt
 __pycache__/
 .DS_Store
+obj_dir_cov/
+obj_dir_cov_vec/
+coverage/
+coverage.dat
