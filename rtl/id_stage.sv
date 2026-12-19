@@ -46,14 +46,9 @@ module id_stage import rv32i_pkg::*; (
   logic [31:0] imm_i, imm_s, imm_b, imm_u, imm_j;
   assign imm_i = {{20{instr[31]}}, instr[31:20]};
   assign imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
-  assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+  assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0}; // Phase 2: 13-bit signed branch offset
   assign imm_u = {instr[31:12], 12'd0};
   assign imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
-
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [31:0] imm_b_phase2_unused;
-  assign imm_b_phase2_unused = imm_b; // Used when Phase 2 branch decode is enabled
-  /* verilator lint_on UNUSEDSIGNAL */
 
   always_comb begin
     ctrl = '0;
@@ -136,6 +131,19 @@ module id_stage import rv32i_pkg::*; (
         end
       end
 
+      7'b1100011: begin // Phase 2: B-type conditional branches
+        if (funct3 == 3'b000 || funct3 == 3'b001 || // BEQ (000) or BNE (001)
+            funct3 == 3'b100 || funct3 == 3'b101 || // BLT (100) or BGE (101)
+            funct3 == 3'b110 || funct3 == 3'b111) begin // BLTU (110) or BGEU (111)
+          ctrl.is_branch     = 1'b1;                // Tell EX stage this is a branch
+          ctrl.branch_funct3 = funct3;              // Pass comparison type to EX stage
+          ctrl.opa_sel       = OP_A_PC;             // Branch target uses PC + imm_b
+          imm                = imm_b;               // Send branch offset to ID/EX
+        end else begin
+          ctrl.illegal = 1'b1;                      // Invalid funct3 (010/011) -> trap
+        end
+      end
+
       7'b0110111: begin // LUI
         ctrl.reg_write = 1'b1;
         ctrl.opb_sel   = OP_B_IMM;
@@ -171,11 +179,10 @@ module id_stage import rv32i_pkg::*; (
         imm = imm_i;
       end
 
-      7'b1110011: begin // SYSTEM (EBREAK = halt; ECALL arrives in Phase 2)
+      7'b1110011: begin // SYSTEM (EBREAK = halt; ECALL = Phase 2 trap)
         if (instr == 32'h0010_0073) begin
           ctrl.is_ebreak = 1'b1;
         end else if (instr == 32'h0000_0073) begin
-          // Phase 2: set ctrl.is_ecall = 1'b1 and wire exception redirect
           ctrl.is_ecall  = 1'b1;
         end else begin
           ctrl.illegal   = 1'b1;
@@ -183,9 +190,7 @@ module id_stage import rv32i_pkg::*; (
       end
 
       default: begin
-        // Phase 2: Add 7'b1100011 (Branches: BEQ/BNE/BLT/BGE/BLTU/BGEU)
-        // using imm_b, ctrl.is_branch = 1'b1, and ctrl.branch_funct3 = funct3.
-        ctrl.illegal = 1'b1;
+        ctrl.illegal = 1'b1; // Unknown opcode -> illegal instruction exception
       end
     endcase
   end

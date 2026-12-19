@@ -3,7 +3,8 @@
 //
 // Loads a .hex program into instruction memory, dumps waveforms
 // to dump.vcd, writes retirement traces to retire_log.txt, and
-// halts cleanly when EBREAK retires (or after MAX_CYCLES).
+// halts cleanly when EBREAK retires, on a precise trap (when
+// TRAP_ENABLE_VEC == 0), or after MAX_CYCLES.
 //
 // Log format (matches sw/golden_model.py):
 //   <pc_hex> R <rd_dec> <wdata_hex>          (reg writes, rd != 0)
@@ -11,12 +12,20 @@
 // ============================================================
 `timescale 1ns/1ps
 
-module tb_core;
+module tb_core #(
+    parameter int          USE_DYNAMIC_BP  = 1,             // 1 = 2-bit BHT+BTB, 0 = Static NT
+    parameter int          TRAP_ENABLE_VEC = 0,             // 0 = halt on trap, 1 = jump to TRAP_VECTOR
+    parameter logic [31:0] TRAP_VECTOR     = 32'h0000_0100  // Optional trap handler PC
+);
 
   logic clk   = 1'b0;
   logic rst_n = 1'b0;
 
-  core_top dut (
+  core_top #(
+      .USE_DYNAMIC_BP (USE_DYNAMIC_BP),
+      .TRAP_ENABLE_VEC(TRAP_ENABLE_VEC),
+      .TRAP_VECTOR    (TRAP_VECTOR)
+  ) dut (
       .clk  (clk),
       .rst_n(rst_n)
   );
@@ -27,6 +36,34 @@ module tb_core;
   string  program_hex;
   int     max_cycles;
   int     cycle_count = 0;
+
+  // Phase 2: Performance & trap counters
+  int     retired_count;
+  int     bp_total_count;
+  int     bp_miss_count;
+  int     trap_count;
+
+  function automatic string cause_name(input logic [3:0] cause);
+    case (cause)
+      4'd0:    return "instruction address misaligned";
+      4'd2:    return "illegal instruction";
+      4'd4:    return "load address misaligned";
+      4'd6:    return "store address misaligned";
+      4'd11:   return "ECALL";
+      default: return "unknown";
+    endcase
+  endfunction
+
+  function automatic void report_stats(input int final_retired, input int final_traps);
+    real cpi_val;
+    real miss_pct;
+    cpi_val  = (final_retired > 0) ? (real'(cycle_count) / real'(final_retired)) : 0.0;
+    miss_pct = (bp_total_count > 0) ? (100.0 * real'(bp_miss_count) / real'(bp_total_count)) : 0.0;
+    $display("tb_core: stats bp_mode=%0s cycles=%0d retired=%0d CPI=%.2f branches=%0d mispredicts=%0d miss_rate=%.1f%% traps=%0d",
+             (USE_DYNAMIC_BP != 0) ? "dynamic" : "static",
+             cycle_count, final_retired, cpi_val,
+             bp_total_count, bp_miss_count, miss_pct, final_traps);
+  endfunction
 
   initial begin
     if (!$value$plusargs("PROGRAM=%s", program_hex))
@@ -55,6 +92,7 @@ module tb_core;
 
     $fclose(trace_fd);
     $display("tb_core: reached MAX_CYCLES (%0d) on %s", max_cycles, program_hex);
+    report_stats(retired_count, trap_count);
     $finish;
   end
 
@@ -63,20 +101,44 @@ module tb_core;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      // Held in reset: no trace logging
-    end else if (dut.memwb_valid_q) begin
-      if (dut.memwb_ctrl_q.is_ebreak) begin
-        $fclose(trace_fd);
-        $display("tb_core: EBREAK retired at PC=0x%08h after %0d cycles (%s)",
-                 retire_pc, cycle_count, program_hex);
-        $finish;
-      end else if (dut.memwb_ctrl_q.reg_write && (dut.memwb_rd_addr_q != 5'd0)) begin
-        $fdisplay(trace_fd, "%08h R %0d %08h",
-                  retire_pc, dut.memwb_rd_addr_q, dut.memwb_wb_data_q);
-      end else if (dut.memwb_ctrl_q.mem_write) begin
-        $fdisplay(trace_fd, "%08h M %08h %08h %0d",
-                  retire_pc, dut.memwb_store_addr_q, dut.memwb_store_data_q,
-                  dut.memwb_ctrl_q.mem_size);
+      retired_count  <= 0;
+      bp_total_count <= 0;
+      bp_miss_count  <= 0;
+      trap_count     <= 0;
+    end else begin
+      // Count every conditional branch resolved in EX (never stalled)
+      if (dut.bp_update_en)     bp_total_count <= bp_total_count + 1;
+      if (dut.bp_mispredict_ex) bp_miss_count  <= bp_miss_count + 1;
+
+      if (dut.memwb_valid_q) begin
+        if (dut.memwb_exc_valid_q) begin
+          // Precise trap reached MEM/WB: no reg/mem side effect was committed
+          trap_count <= trap_count + 1;
+          $display("tb_core: TRAP mcause=%0d (%s) at PC=0x%08h (mepc=0x%08h) after %0d cycles (%s)",
+                   dut.memwb_exc_cause_q, cause_name(dut.memwb_exc_cause_q),
+                   retire_pc, dut.mepc_q, cycle_count, program_hex);
+          if (TRAP_ENABLE_VEC == 0) begin
+            $fclose(trace_fd);
+            report_stats(retired_count, trap_count + 1);
+            $finish;
+          end
+        end else if (dut.memwb_ctrl_q.is_ebreak) begin
+          $fclose(trace_fd);
+          $display("tb_core: EBREAK retired at PC=0x%08h after %0d cycles (%s)",
+                   retire_pc, cycle_count, program_hex);
+          report_stats(retired_count + 1, trap_count);
+          $finish;
+        end else begin
+          retired_count <= retired_count + 1;
+          if (dut.memwb_ctrl_q.reg_write && (dut.memwb_rd_addr_q != 5'd0)) begin
+            $fdisplay(trace_fd, "%08h R %0d %08h",
+                      retire_pc, dut.memwb_rd_addr_q, dut.memwb_wb_data_q);
+          end else if (dut.memwb_ctrl_q.mem_write) begin
+            $fdisplay(trace_fd, "%08h M %08h %08h %0d",
+                      retire_pc, dut.memwb_store_addr_q, dut.memwb_store_data_q,
+                      dut.memwb_ctrl_q.mem_size);
+          end
+        end
       end
     end
   end
